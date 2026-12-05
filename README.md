@@ -35,21 +35,16 @@ Lucas-Kanade 光流关联都留在 C++，两个检测网络则复用进程中已
 ```bash
 python -m core.pitchcal.cli annotate \
     --video input_vids/test2.mp4 --frame 0 \
-    --out config/anchors/test2.json --pitch 105x68
-python main.py --video input_vids/test2.mp4 --anchor config/anchors/test2.json \
-    --start-frame 0 --max-frames 200 --no-display
+    --out anchors/test2.json --pitch 105x68
+python main.py --video input_vids/test2.mp4 --anchor anchors/test2.json \
+    --start-frame 0 --max-frames 200
 ```
 
-标注器是 PitchCal 项目的裁剪版本（`core/pitchcal`）：点击命名地标和/或描出可见白线，
-按 `w` 保存。`core/anchor_bootstrap.py` 会把锚点（z 向上）转换为运行时相机并校验；
-地面投影直接使用锚点单应矩阵，因此第一个锚点帧与标注结果一致。
+标注anchor引导：点击命名地标和/或描出可见白线，按 `w` 保存。
 
-默认 `--calib-backend pitchcal` 使用 PitchCal 的 LK/SIFT 地面跟踪器逐帧传递相机，
-并每隔 `--line-every` 帧（默认 4）运行一次 LSD + 白线证据，用于 line-hit 置信度和
-带门限的单应矩阵修正。BroadTrack 只在初始化以及可选的 `--broadtrack-every N`
-关键帧上运行。`--calib-backend broadtrack` 恢复逐帧语义线分割 + Ceres 求解。
-球员检测由 `--player-interval`（默认 0.15 秒）控制；跳过的帧复用上一次的检测框，
-供标定掩膜、BEV 点和球队分配使用。
+场地检测流程：默认使用 LK/SIFT 地面跟踪器逐帧传递相机，并每隔 `--line-every` 帧（默认 4）运行一次 LSD + 白线证据进行修正
+BroadTrack 只在初始化以及可选的 `--broadtrack-every N` 关键帧上运行。
+球员检测频率由 `--player-interval`（默认 0.15 秒）控制。
 
 ### II. 球员识别跟踪
 
@@ -57,7 +52,7 @@ python main.py --video input_vids/test2.mp4 --anchor config/anchors/test2.json \
 
 ![Player Tracker in BEV](docs/player_track_bev.png)
 
-1. 用分割模型检测画面中的所有人员，球员/裁判/守门员身份由 `core/team_assigner.py` 后续推断
+1. 用分割模型检测画面中的所有人员，球队由 `core/team_assigner.py` 推断，裁判/守门员由 `core/outlier_classifier.py` 从 outliers 中判定
 
 2. 用 BoT-SORT 进行跟踪，会自动处理 GMC, ReId, Kalman Filter
 

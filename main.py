@@ -228,7 +228,7 @@ def main():
     )
     player_tracker = PlayerTracker(PLAYER_MODEL_PATH, device)
     player_positions = PlayerPositionFilter(pitch_length=pitch_length, pitch_width=pitch_width)
-    team_assigner = TeamAssigner(pitch_length=pitch_length)
+    team_assigner = TeamAssigner(pitch_length=pitch_length, pitch_width=pitch_width)
 
     # BroadTrack is loaded lazily: with an anchor and no periodic keyframes the
     # pitchcal backend never needs its detectors at all.

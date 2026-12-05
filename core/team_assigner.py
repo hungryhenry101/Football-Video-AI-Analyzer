@@ -1,4 +1,4 @@
-"""Cluster tracked people into 2 teams + referee and goalkeepers
+"""Cluster tracked people into 2 teams
 
 Given a list of return from ``PlayerTracker.update``: [{id, bbox, cls, conf, mask}]
 as well as ``PlayerPositionFilter.update``: [{track_id: (x, y)}]
@@ -8,6 +8,9 @@ Two stages:
 2. ``cluster_colours`` finds the two teams among those per-player colours
 
 Colour is in CIE-Lab. Clustering uses ``a``/``b`` plus ``L`` with weight.
+
+Players outside both team colours are left as outliers.
+``OutlierClassifier`` (``core.outlier_classifier``) handles them.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from collections import deque, defaultdict, Counter
 from typing import NamedTuple
 
 from core.log import TRACE, get_logger
+from core.outlier_classifier import GOALKEEPER, REFEREE, OutlierClassifier
 
 logger = get_logger(__name__)
 
@@ -27,8 +31,6 @@ TEAM_A = 0
 TEAM_B = 1
 
 PLAYER = "player"
-GOALKEEPER = "goalkeeper"
-REFEREE = "referee"
 
 ROLE_COLOURS = {REFEREE: (0, 255, 255), GOALKEEPER: (255, 0, 255)}
 UNKNOWN_COLOUR = (128, 128, 128)
@@ -51,12 +53,14 @@ class Assignment(NamedTuple):
     team: int | None
     role: str
 
+
 class TeamAssigner:
     """Assign a team and a role to each tracked person.
 
     Args:
         min_pixels: fewest torso pixels worth clustering.
         max_samples: cap on the pixels fed to a per-player k-means.
+        pitch_length, pitch_width: world pitch size in metres
     """
 
     def __init__(
@@ -64,10 +68,13 @@ class TeamAssigner:
         min_pixels: int = 30,
         max_samples: int = 1000,
         pitch_length: float = PITCH_LENGTH,
+        pitch_width: float = 68.0,
     ):
         self.min_pixels = min_pixels
         self.max_samples = max_samples
         self.pitch_length = float(pitch_length)
+        self.pitch_width = float(pitch_width)
+        self.outlier_classifier = OutlierClassifier(pitch_length, pitch_width)
 
         self._kernel = np.ones((3, 3), np.uint8)
         self._criteria = (
@@ -84,8 +91,9 @@ class TeamAssigner:
         self.off_pitch: set[int] = set() # ids off pitch
         logger.debug(
             "TeamAssigner: min_pixels=%d max_samples=%d L_WEIGHT=%.2f "
-            "REF_DIST_FACTOR=%.1f REF_DIST_FLOOR=%.1f",
-            self.min_pixels, self.max_samples, L_WEIGHT, REF_DIST_FACTOR, REF_DIST_FLOOR,
+            "REF_DIST_FACTOR=%.1f REF_DIST_FLOOR=%.1f lateral=%.1fm",
+            self.min_pixels, self.max_samples, L_WEIGHT, REF_DIST_FACTOR,
+            REF_DIST_FLOOR, self.outlier_classifier.max_lateral,
         )
 
     # ---------------------------------------------------------------- stage 1
@@ -274,32 +282,29 @@ class TeamAssigner:
             len(ids), float(nearest.max()) if len(nearest) else 0.0, threshold,
         )
 
-        outliers = {}  # tid -> world position
+        outlier_ids = {
+            int(tid) for tid, dist in zip(ids, nearest)
+            if dist > threshold and tid in on_pitch_pos
+        }
 
+        team_groups = [set(), set()]
         for tid, label, dist in zip(ids, labels, nearest):
             if dist <= threshold:
                 self.assign_acc[tid].append(Assignment(int(label), PLAYER))
-                continue
+                if tid in on_pitch_pos:
+                    team_groups[int(label)].add(int(tid))
 
-            # a track not detected this frame is not in ``positions``
-            position = on_pitch_pos.get(tid)
-            if position is not None:
-                outliers[tid] = position
-        if outliers:
-            goal = np.array([self.pitch_length / 2, 0.0])
-
-            gk_id = min(outliers,
-                key=lambda tid: np.linalg.norm(outliers[tid] - goal),
-            )
-            self.assign_acc[gk_id].append(Assignment(None, GOALKEEPER))
-
-            for tid in outliers:
-                if tid != gk_id:
-                    self.assign_acc[tid].append(Assignment(None, REFEREE))
+        # Keepers and referees are both colour outliers.
+        # OutlierClassifier ranks them against the outfield players, not a
+        # fixed distance.
+        roles = self.outlier_classifier.update(
+            on_pitch_pos, outlier_ids, team_groups
+        )
+        if outlier_ids:
             logger.debug(
-                "update: outliers %s -> goalkeeper %s, referee(s) %s",
-                sorted(int(tid) for tid in outliers), int(gk_id),
-                sorted(int(tid) for tid in outliers if tid != gk_id),
+                "update: outlier tracks %s, roles %s",
+                sorted(outlier_ids),
+                {int(tid): role for tid, role in sorted(roles.items())},
             )
 
         # voting the current assignments
@@ -307,6 +312,16 @@ class TeamAssigner:
             tid: Counter(history).most_common(1)[0][0]
             for tid, history in self.assign_acc.items() if history
         }
+        # A role track must never fall back to a team colour.
+        # Otherwise an id switch, or a kit that merges with a team cluster,
+        # would draw the keeper/referee as a player.
+        for tid in self.outlier_classifier.role_history_ids():
+            self.voted_assignments.pop(tid, None)
+        # Roles are already temporally filtered.
+        # They override the vote instead of joining it, so the hysteresis is
+        # not applied twice.
+        for tid, role in roles.items():
+            self.voted_assignments[tid] = Assignment(None, role)
         if logger.isEnabledFor(TRACE):
             for tid in sorted(self.voted_assignments):
                 assignment = self.voted_assignments[tid]

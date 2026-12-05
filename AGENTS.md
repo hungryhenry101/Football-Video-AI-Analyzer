@@ -178,7 +178,7 @@ wireframe through the current `H` with `draw_homography_lines()`, so both
 backends share the projection path.
 
 ### 2. Player tracking — `core/player_tracker.py`
-`PlayerTracker` wraps a YOLO-seg model (`model.track(..., tracker="config/botsort.yaml")`) giving BoT-SORT (handles GMC, ReID, Kalman). `update(frame)` returns a list of dicts `{id, bbox, cls, conf, mask}`; `cls` is always 0 (COCO person) — player/referee/goalkeeper roles are inferred later by `core/team_assigner.py`. In `main.py` it runs *before* the calibration so its boxes can be handed to the calibration as its "moving player" mask.
+`PlayerTracker` wraps a YOLO-seg model (`model.track(..., tracker="config/botsort.yaml")`) giving BoT-SORT (handles GMC, ReID, Kalman). `update(frame)` returns a list of dicts `{id, bbox, cls, conf, mask}`; `cls` is always 0 (COCO person) — teams are inferred later by `core/team_assigner.py`, and goalkeeper/referee roles by `core/outlier_classifier.py`. In `main.py` it runs *before* the calibration so its boxes can be handed to the calibration as its "moving player" mask.
 
 Detection is sparse: `--player-interval` seconds (default 0.15). On skipped
 frames the previous detections are reused for the calibration's player masks,
@@ -187,6 +187,41 @@ the BEV dots and the team assignment; `PlayerPositionFilter` and
 camera-view track overlay is only drawn on detection frames.
 
 Turning a detection into a pitch position is `core/player_position.py`: `foot_point` is the box's float bottom-centre, and `PlayerPositionFilter` Kalman-filters each track's world position. The projection magnifies a pixel of foot jitter into 0.12 m at the near touchline and 0.61 m at the far goal line, so the filtering happens *after* projection, and both the BEV dots and `TeamAssigner`'s on-pitch verdict use the filtered point — the mask-based foot points that look more precise measured worse (0.170 vs 0.148 m/frame on test1).
+
+Team assignment is `core/team_assigner.py`. Jersey colours are clustered into
+two teams; a track whose colour is far from both centres is an outlier.
+Goalkeepers and referees are *both* outliers, so
+`core/outlier_classifier.py`'s `OutlierClassifier` separates them by *relative
+depth*: for each goal, a
+track's depth is the fraction of one team's outfield players **on that side**
+that are farther from the goal than it is. The candidate must be on that side
+and at least four outfield players must be visible there; both teams are tried
+and the better rank is kept. No absolute distance-to-goal threshold is used.
+A track needs ≥ 65 % depth to be a keeper candidate; only tracks within 15
+percentage points of the deepest candidate on that side compete, and they are
+ranked by depth, then by mean distance to the goal — a relative comparison
+among the detected tracks. A track outside that margin is a referee. At most
+one keeper is reported per goal end; every other outlier with at least 12
+outlier observations is a referee, unless it is a competitive keeper candidate
+waiting behind the incumbent. If no track ranks deep enough, no goalkeeper is
+reported.
+Roles are sticky for a track's lifetime: a referee's kit can drift into a
+team's colour cluster (assistants in white/black against a white team), and
+releasing the role fell back to stale team votes and drew the referee as a
+player. The same applies to a keeper after an id switch. A role track's old
+team votes are stripped, so it is never drawn as a player; the state is only
+forgotten after 200 observations unseen. A keeper whose mean depth falls below
+40 % (he has left the goal for a full window) is released, and a released role
+track stays unlabelled — it never becomes a team player or a referee. A
+challenger must itself have been seen within 3 observations, and must beat the
+incumbent's depth by 10 percentage points or be at least 15 % closer to the
+goal. When the incumbent has not been seen for more than 3 but at most 30
+observations, a new outlier near the same goal inherits the role after 3
+observations if its depth is at least 55 %: this is the id-switch handover, and
+it stops the replacement from being labelled a referee first. A track already
+marked referee can be promoted to keeper only with a full 60-observation
+window at ≥ 95 % depth. Roles override the team vote rather than being voted on
+again.
 
 ### 3. Ball tracking — `core/ball_tracker.py`
 `BallDetector` (YOLO, class 0 only) produces pixel detections; `get_candidates()` returns `BallCandidate`s that carry both the pixel box and the ground-plane BEV position (`homography_pixel_to_ground` on the pitchcal path, `pixel_to_ground` on the camera path), plus a diagnostic-only `z_est` from `pixel_to_3d` (camera path only).

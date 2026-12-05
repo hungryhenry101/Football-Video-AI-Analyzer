@@ -9,6 +9,7 @@ __pycache__/
 *.pt
 *.pth
 output/
+anchors/
 /models/*
 *.pdf
 
