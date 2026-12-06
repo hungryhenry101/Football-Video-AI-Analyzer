@@ -58,6 +58,14 @@ class BallTrackerConfig:
     process_noise_xy: float = 0.05
     process_noise_v: float = 6.0
 
+    # Pixel-space continuity fallback for high aerial balls whose z=0 ground
+    # intersection bends past gate_max_m, leaves the pitch, or goes above horizon.
+    enable_pixel_continuity: bool = True
+    pixel_gate_base_px: float = 55.0
+    pixel_gate_per_miss_px: float = 30.0
+    pixel_gate_max_px: float = 180.0
+    pixel_conf_min: float = 0.18
+
 
 class BallDetector:
     def __init__(self, model_path, device):
@@ -209,6 +217,24 @@ class BallTracker:
         ]).astype(np.float64)
         self.kf.R = np.eye(2) * 0.25
 
+        # Image-plane Kalman filter [u, v, vu, vv] for aerial continuity when
+        # the z=0 ground projection diverges or leaves the pitch/horizon.
+        self.pixel_kf = KalmanFilter(dim_x=4, dim_z=2)
+        self.pixel_kf.F = np.array([
+            [1, 0, dt, 0],
+            [0, 1, 0, dt],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
+        ], dtype=np.float64)
+        self.pixel_kf.H = np.array([
+            [1, 0, 0, 0],
+            [0, 1, 0, 0],
+        ], dtype=np.float64)
+        self.pixel_kf.Q = np.diag([4.0, 4.0, 2500.0, 2500.0]).astype(np.float64)
+        self.pixel_kf.R = np.eye(2) * 9.0
+        self._has_pixel_track = False
+        self._pixel_pred = None
+
         self.state = TENTATIVE
         self.miss_count = 0        # frames since the last kf.update()
         self.reject_count = 0      # consecutive plausible-but-not-gated frames
@@ -217,6 +243,9 @@ class BallTracker:
         self._frame_counter = 0    # process_frame() calls, for time windows
 
         self._last_accepted = None     # (x, y) of the last accepted measurement
+        self.last_accepted_pixel = None
+        self.last_accepted_pixel_frame = None
+        self.last_accepted_conf = 0.0
         self._confirm_anchor = None    # (x, y) of the first candidate in a run
         self._confirm_entry = None     # the anchor candidate itself
         self._confirm_frame = None     # frame counter when the anchor was set
@@ -257,20 +286,26 @@ class BallTracker:
         self._stat_gate_m = None
         self._phys_gate_m = None
 
-        # Static marks / foot bands only gate new tracks here. While OCCLUDED
-        # the prediction is still meaningful, so a motion-consistent candidate
-        # must not be thrown away by those priors; they are applied to tier-2
-        # recovery candidates inside _gate_and_update instead.
         acquisition = self.state in (TENTATIVE, LOST)
-        entries, n_plausible = self._build_entries(candidates, acquisition, player_boxes)
-
         pred = None
         best = None
         accepted = False
 
         # Predict exactly once per frame; TENTATIVE has no track yet.
+        self._pixel_pred = None
         if self.state != TENTATIVE:
             pred = self._predict()
+            if self._has_pixel_track and not (self.state == LOST and (self._dropped or self.miss_count >= self.n_drop)):
+                self.pixel_kf.predict()
+                self.pixel_kf.P = (self.pixel_kf.P + self.pixel_kf.P.T) / 2
+                if np.isfinite(self.pixel_kf.x).all():
+                    self._pixel_pred = (float(self.pixel_kf.x[0].item()), float(self.pixel_kf.x[1].item()))
+                else:
+                    self._has_pixel_track = False
+
+        # Build entries after _pixel_pred is ready so aerial continuity can
+        # preserve candidates whose z=0 ground projection leaves the pitch/horizon.
+        entries, n_plausible = self._build_entries(candidates, acquisition, player_boxes)
 
         if not calib_valid:
             # Calibration is stale: advance the track without trusting pixels.
@@ -330,6 +365,12 @@ class BallTracker:
             self.miss_count = 0
             self.reject_count = 0
             self._dropped = False
+            if best is not None:
+                self.last_accepted_pixel = (float(best["u"]), float(best["v"]))
+                self.last_accepted_conf = float(best["conf"])
+                self.last_accepted_pixel_frame = (
+                    frame_idx if frame_idx is not None else self._frame_counter - 1
+                )
 
         if self.state != state_before:
             logger.debug(
@@ -360,6 +401,17 @@ class BallTracker:
         if self.get_position() is None:
             return None
         return float(self.kf.x[2].item()), float(self.kf.x[3].item())
+
+    def accepted_pixel_at(self, frame_idx):
+        """Pixel and confidence of the measurement accepted on this frame.
+
+        Returns ``(None, 0.0)`` when no measurement was accepted on
+        ``frame_idx`` -- the last accepted pixel may belong to an earlier
+        frame, and the 3D reconstruction tracks the observed path only.
+        """
+        if self.last_accepted_pixel_frame != frame_idx:
+            return None, 0.0
+        return self.last_accepted_pixel, self.last_accepted_conf
 
     # --------------------------------------------------------------- logging
 
@@ -480,6 +532,10 @@ class BallTracker:
         for entry in entries:
             if not entry["plausible"]:
                 continue
+            if entry["aerial_only"]:
+                entry["d2"], entry["dist_m"] = np.inf, np.inf
+                entry["reason"] = "aerial_pixel"
+                continue
             d2, dist = self._innovation_stats(entry["x"], entry["y"])
             entry["d2"], entry["dist_m"] = d2, dist
             if not np.isfinite(d2):
@@ -502,6 +558,9 @@ class BallTracker:
                 entry["reason"] = "gate"
 
         if not passing:
+            aerial = self._pixel_continuity_fallback(entries)
+            if aerial is not None:
+                return aerial, True, []
             return None, False, recoverable
 
         best = min(passing, key=lambda e: e["d2"])
@@ -509,11 +568,67 @@ class BallTracker:
         if not (np.isfinite(self.kf.x).all() and np.isfinite(self.kf.P).all()):
             self._invalidate()
             return None, False, []
+        self._update_pixel_kf(best["u"], best["v"], reset=not self._has_pixel_track)
         best["accepted"] = 1
         best["reason"] = "accepted"
         self.state = TRACKING
         self._reset_confirm()
         return best, True, []
+
+    def _pixel_gate_radius(self):
+        return min(
+            self.config.pixel_gate_max_px,
+            self.config.pixel_gate_base_px + self.config.pixel_gate_per_miss_px * self.miss_count,
+        )
+
+    def _pixel_continuity_fallback(self, entries):
+        """Keep an active track alive in pixel space during high aerial flight."""
+        if not self.config.enable_pixel_continuity or self._pixel_pred is None:
+            return None
+        pu, pv = self._pixel_pred
+        gate_px = self._pixel_gate_radius()
+        candidates = []
+        for entry in entries:
+            if not entry["plausible"]:
+                continue
+            if entry["acq_reason"] is not None:
+                continue
+            if entry["conf"] < self.config.pixel_conf_min:
+                continue
+            p_dist = float(np.hypot(entry["u"] - pu, entry["v"] - pv))
+            if p_dist <= gate_px:
+                candidates.append((p_dist, entry))
+        if not candidates:
+            return None
+        _, best = min(candidates, key=lambda item: item[0])
+        self._update_pixel_kf(best["u"], best["v"], reset=False)
+        # Re-center the 2D ground KF loosely when the z=0 point is still inside
+        # the pitch so landing back on turf reconnects cleanly without dragging
+        # velocity along the fake aerial curve.
+        if not best["aerial_only"] and best["x"] is not None and best["y"] is not None:
+            self.kf.x[0, 0] = best["x"]
+            self.kf.x[1, 0] = best["y"]
+            self.kf.x[2, 0] *= 0.5
+            self.kf.x[3, 0] *= 0.5
+            self.kf.P = np.diag([4.0, 4.0, 40.0, 40.0]).astype(np.float64)
+            self._last_accepted = (best["x"], best["y"])
+        best["accepted"] = 1
+        best["tier"] = 1
+        best["aerial_pixel"] = True
+        best["reason"] = "accepted_aerial_pixel"
+        self.state = TRACKING
+        self._reset_confirm()
+        return best
+
+    def _update_pixel_kf(self, u, v, reset=False):
+        if reset or not self._has_pixel_track:
+            self.pixel_kf.x = np.array([[float(u)], [float(v)], [0.0], [0.0]], dtype=np.float64)
+            self.pixel_kf.P = np.diag([16.0, 16.0, 2500.0, 2500.0]).astype(np.float64)
+            self._has_pixel_track = True
+            return
+        self.pixel_kf.update(np.array([float(u), float(v)], dtype=np.float64))
+        if not (np.isfinite(self.pixel_kf.x).all() and np.isfinite(self.pixel_kf.P).all()):
+            self._has_pixel_track = False
 
     def _statistical_gate_radius(self):
         S = self.kf.H @ self.kf.P @ self.kf.H.T + self.kf.R
@@ -521,7 +636,7 @@ class BallTracker:
 
     def _try_reacquire(self, entries):
         """Confirm a candidate over frames, then hard-reset the filter."""
-        plausible = [e for e in entries if e["plausible"]]
+        plausible = [e for e in entries if e["plausible"] and not e["aerial_only"]]
         if self._last_accepted is not None:
             elapsed = max(self.miss_count, 1) * self.dt
             ax, ay = self._last_accepted
@@ -612,6 +727,7 @@ class BallTracker:
         vy = float(np.clip(vy, -limit, limit))
         self.kf.x = np.array([[entry["x"]], [entry["y"]], [vx], [vy]], dtype=np.float64)
         self.kf.P = np.eye(4, dtype=np.float64) * 0.1
+        self._update_pixel_kf(entry["u"], entry["v"], reset=True)
         self._dropped = False
         self.state = TRACKING
         self.miss_count = 0
@@ -625,6 +741,7 @@ class BallTracker:
         )
         self.state = LOST
         self._dropped = True
+        self._has_pixel_track = False
         self.miss_count = max(self.miss_count, self.n_drop)
         self._reset_confirm()
 
@@ -656,27 +773,39 @@ class BallTracker:
     # -------------------------------------------------------------- filtering
 
     def _filter(self, cand, acquisition, player_boxes):
-        """Return (passes_always_on, plausible, reason, acquisition_reason)."""
-        if cand.x is None or cand.y is None:
-            return False, False, "unprojectable", None
-        if not (np.isfinite(cand.x) and np.isfinite(cand.y)):
-            return False, False, "unprojectable", None
-        margin = self.config.pitch_margin_m
-        if (abs(cand.x) > self.config.pitch_length / 2.0 + margin
-                or abs(cand.y) > self.config.pitch_width / 2.0 + margin):
-            return False, False, "outside_pitch", None
+        """Return (passes_always_on, plausible, reason, acquisition_reason, aerial_only)."""
         if (not np.isfinite(cand.width_px) or not np.isfinite(cand.height_px)
                 or cand.width_px <= 0 or cand.height_px <= 0):
-            return False, False, "bbox_shape", None
+            return False, False, "bbox_shape", None, False
         if not (2.0 <= cand.width_px <= 80.0):
-            return False, False, "bbox_shape", None
+            return False, False, "bbox_shape", None, False
         if not (0.5 <= cand.height_px / cand.width_px <= 2.0):
-            return False, False, "bbox_shape", None
+            return False, False, "bbox_shape", None, False
+
+        ground_ok = (
+            cand.x is not None and cand.y is not None
+            and np.isfinite(cand.x) and np.isfinite(cand.y)
+        )
+        margin = self.config.pitch_margin_m
+        inside = ground_ok and (
+            abs(cand.x) <= self.config.pitch_length / 2.0 + margin
+            and abs(cand.y) <= self.config.pitch_width / 2.0 + margin
+        )
+
+        if not ground_ok or not inside:
+            if (not acquisition and self.config.enable_pixel_continuity
+                    and self._pixel_pred is not None
+                    and cand.conf >= self.config.pixel_conf_min
+                    and not self._in_foot_band(cand.u, cand.v, player_boxes)):
+                pu, pv = self._pixel_pred
+                if np.hypot(cand.u - pu, cand.v - pv) <= self._pixel_gate_radius():
+                    return True, True, "aerial_pixel", None, True
+            return False, False, ("unprojectable" if not ground_ok else "outside_pitch"), None, False
 
         acq_reason = self._acquisition_reason(cand, player_boxes)
         if acquisition and acq_reason is not None:
-            return True, False, acq_reason, acq_reason
-        return True, True, "none", acq_reason
+            return True, False, acq_reason, acq_reason, False
+        return True, True, "none", acq_reason, False
 
     def _acquisition_reason(self, cand, player_boxes):
         for mx, my in self.static_marks:
@@ -712,7 +841,7 @@ class BallTracker:
         entries = []
         n_plausible = 0
         for cand in candidates:
-            always_ok, plausible, reason, acq_reason = self._filter(
+            always_ok, plausible, reason, acq_reason, aerial_only = self._filter(
                 cand, acquisition, player_boxes)
             if always_ok:
                 n_plausible += 1
@@ -721,6 +850,7 @@ class BallTracker:
                 "width_px": cand.width_px, "height_px": cand.height_px,
                 "conf": cand.conf, "z_est": cand.z_est,
                 "plausible": int(plausible), "accepted": 0, "tier": 0,
+                "aerial_only": aerial_only, "aerial_pixel": False,
                 "reason": reason, "acq_reason": acq_reason,
                 "d2": None, "dist_m": None,
             })

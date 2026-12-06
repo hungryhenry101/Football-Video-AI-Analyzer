@@ -22,7 +22,8 @@ from core.pitch_tracker import PitchHomographyTracker, PitchTrackConfig
 from core.pitchcal.geometry import project_polyline_segments
 from core.player_tracker import PlayerTracker
 from core.player_position import PlayerPositionFilter
-from core.ball_tracker import OCCLUDED, BallDetector, BallTracker, BallTrackerConfig
+from core.ball_render import Ball3DView, compose_bev, draw_tracked_ball_bev
+from core.ball_tracker import BallDetector, BallTracker, BallTrackerConfig
 from core.team_assigner import TeamAssigner
 
 logger = get_logger(__name__)
@@ -120,6 +121,15 @@ def parse_args():
     parser.add_argument(
         "--player-interval", type=float, default=0.15,
         help="seconds between YOLO player detections (default 0.15)",
+    )
+    parser.add_argument(
+        "--ball-3d-delay", type=float, default=1.8,
+        help="lookahead buffer in seconds for 3D ball trajectory reconstruction "
+             "(default 1.8; 0 disables buffering and uses 2D ground projection)",
+    )
+    parser.add_argument(
+        "--no-ball-3d", action="store_true",
+        help="disable 3D ball trajectory reconstruction and render raw 2D BEV",
     )
 
     logging_group = parser.add_argument_group("logging")
@@ -328,6 +338,32 @@ def main():
         cv2.moveWindow("cam", 50, 50)
         cv2.moveWindow("bev", 50 + width + 20, 50)
 
+    def emit(cam_out, bev_out) -> bool:
+        """Write (and show) the two views of one frame; False on 'q'."""
+        out_cam.write(cam_out)
+        out_bev.write(bev_out)
+        if not display:
+            return True
+        cv2.imshow("cam", cam_out)
+        cv2.imshow("bev", bev_out)
+        return cv2.waitKey(max(1, int(1000 / fps))) & 0xFF != ord("q")
+
+    ball_view = None
+    if not args.no_ball_3d and float(args.ball_3d_delay) > 0.0:
+        ball_view = Ball3DView.create(
+            fps=fps,
+            buffer_s=max(0.2, float(args.ball_3d_delay)),
+            pitch_length=pitch_length,
+            pitch_width=pitch_width,
+            geometry=geometry,
+            bev_template=bev_template,
+            emit=emit,
+        )
+        logger.info(
+            "3D ball reconstruction enabled (lookahead %.2fs = %d frame(s))",
+            ball_view.buffer_s, ball_view.delay_frames,
+        )
+
     calib_was_valid = True
     processed = 0
     last_player_dets = []
@@ -335,7 +371,9 @@ def main():
     last_on_pitch = {}
     last_homography = None
     last_K = last_R = last_t = None
+    last_k1 = 0.0
     player_accumulator = player_interval  # detect on the first frame
+    user_quit = False
     started = time.perf_counter()
 
     try:
@@ -348,7 +386,6 @@ def main():
             frame = cv2.resize(frame, (width, height))
             set_frame_context(frame_idx)
             cam_canva = frame.copy()
-            bev_canva = bev_template.copy()
 
             # A new manual anchor replaces the tracker state at its exact frame.
             anchor_applied = False
@@ -375,6 +412,7 @@ def main():
             # ------------------------------------------------------ calibration
             homography = None
             K = R = t = None
+            k1 = 0.0
             calib_valid = False
             calib_score = 0.0
             calib_reinit = False
@@ -386,6 +424,7 @@ def main():
                 new_calib = engine.estimate(frame, boxes=player_boxes)
                 if new_calib is not None:
                     K, R, t = new_calib["K"], new_calib["R"], new_calib["t"]
+                    k1 = float(new_calib.get("k1", 0.0))
                     homography = homography_from_camera(K, R, t)
                     calib_valid = True
                     calib_score = float(new_calib["score"])
@@ -398,6 +437,7 @@ def main():
                     new_calib = broadtrack().estimate(frame, boxes=player_boxes)
                     if new_calib is not None:
                         K, R, t = new_calib["K"], new_calib["R"], new_calib["t"]
+                        k1 = float(new_calib.get("k1", 0.0))
                         homography = homography_from_camera(K, R, t)
                         principal = (float(K[0, 2]), float(K[1, 2]))
                         pitch_tracker = PitchHomographyTracker(
@@ -432,6 +472,7 @@ def main():
                         keyframe = engine.estimate(frame, boxes=player_boxes)
                         if keyframe is not None:
                             K, R, t = keyframe["K"], keyframe["R"], keyframe["t"]
+                            k1 = float(keyframe.get("k1", 0.0))
                             homography = homography_from_camera(K, R, t)
                             principal = (float(K[0, 2]), float(K[1, 2]))
                             pitch_tracker.reset(homography, principal, float(K[0, 0]))
@@ -446,9 +487,9 @@ def main():
                             )
 
             if homography is not None:
-                last_homography, last_K, last_R, last_t = homography, K, R, t
+                last_homography, last_K, last_R, last_t, last_k1 = homography, K, R, t, k1
             elif last_homography is not None:
-                homography, K, R, t = last_homography, last_K, last_R, last_t
+                homography, K, R, t, k1 = last_homography, last_K, last_R, last_t, last_k1
 
             if calib_valid and not calib_was_valid:
                 logger.info("calibration recovered at frame %d", frame_idx)
@@ -471,9 +512,10 @@ def main():
             else:
                 on_pitch_pos = {}
 
-            for tid, (x, y) in on_pitch_pos.items():
-                px, py = geometry.world_to_bev_px(x, y)
-                cv2.circle(bev_canva, (px, py), 4, team_assigner.draw_colour(tid), -1)
+            player_dots = [
+                (*geometry.world_to_bev_px(x, y), team_assigner.draw_colour(tid))
+                for tid, (x, y) in on_pitch_pos.items()
+            ]
 
             ball_dets = ball_detector.detect(frame) if homography is not None else []
             if homography is not None:
@@ -495,17 +537,7 @@ def main():
                 calib_frames_lost=calib_frames_lost,
                 calib_valid=calib_valid,
             )
-            cv2.putText(
-                bev_canva,
-                f"{ball_tracker.state} m{ball_tracker.miss_count} r{ball_tracker.reject_count}",
-                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 0, 0), 2,
-            )
-            if prediction is not None:
-                px, py = geometry.world_to_bev_px(prediction[0], prediction[1])
-                if ball_tracker.state == OCCLUDED:
-                    cv2.circle(bev_canva, (px, py), 5, (0, 255, 255), 2)  # hollow
-                else:
-                    cv2.circle(bev_canva, (px, py), 5, (0, 255, 255), -1)  # yellow
+            hud_text = f"{ball_tracker.state} m{ball_tracker.miss_count} r{ball_tracker.reject_count}"
 
             logger.debug(
                 "frame: %d players on pitch, %d ball candidate(s); ball state=%s "
@@ -542,15 +574,33 @@ def main():
             cv2.putText(cam_canva, quality, (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
 
-            out_cam.write(cam_canva)
-            out_bev.write(bev_canva)
+            if ball_view is not None:
+                accepted_uv, accepted_conf = ball_tracker.accepted_pixel_at(frame_idx)
+                if not ball_view.push_frame(
+                    frame_idx=frame_idx,
+                    cam_canva=cam_canva,
+                    player_dots=player_dots,
+                    hud_text=hud_text,
+                    pixel_uv=accepted_uv,
+                    conf=accepted_conf,
+                    K=K, R=R, t=t, H=homography, k1=k1,
+                    calib_valid=calib_valid,
+                    tracker_state=ball_tracker.state,
+                    fallback_xy=prediction,
+                    fallback_vxy=ball_tracker.get_velocity(),
+                    player_boxes=player_boxes,
+                ):
+                    user_quit = True
+                    break
+            else:
+                bev_canva = compose_bev(bev_template, player_dots, hud_text)
+                draw_tracked_ball_bev(bev_canva, geometry, prediction, ball_tracker.state)
+                if not emit(cam_canva, bev_canva):
+                    user_quit = True
+                    break
 
-            if display:
-                cv2.imshow("cam", cam_canva)
-                cv2.imshow("bev", bev_canva)
-            delay = max(1, int(1000 / fps))
-            if cv2.waitKey(delay) & 0xFF == ord("q"):
-                break
+        if ball_view is not None and not user_quit:
+            ball_view.flush()
     finally:
         clear_frame_context()
         out_cam.release()
