@@ -53,6 +53,9 @@ A research/learning prototype (not production) that ingests a football match vid
   frame. Useful schedule knobs: `--player-interval 0.15` (seconds),
   `--line-every 4`, `--line-correct-every 20`, `--broadtrack-every N`
   (0 = BroadTrack only for the anchor/bootstrap).
+  3D ball reconstruction is enabled by default with a 1.8 s sliding lookahead
+  window (`--ball-3d-delay 1.8`); pass `--no-ball-3d` to draw the raw `z=0`
+  output directly for A/B comparison.
 
 ### Logging
 `core/log.py` is the single setup; every module does `logger = get_logger(__name__)`.
@@ -237,7 +240,37 @@ again.
 
 Association has two tiers. Tier 1 is the Chi-Square test (`chi2.ppf(chi2_thres, df=2)`) capped at `gate_max_m` and updates the KF directly. Tier 2 is a **physical** bound — `ball_max_speed_mps × time since the last update + gate_margin_m` — and is what keeps a correctly detected fast ball alive after the filter has coasted; tier-2 candidates never update the filter directly and must pass the reacquisition confirmation. `BallTrackerConfig` holds every tunable, including the process noise (`process_noise_xy`, `process_noise_v`), which must be sized for a kicked ball rather than a pedestrian.
 
-Candidate filtering is always-on for projection, pitch bounds and bbox shape. **Static pitch marks and player foot bands only gate new tracks** (`TENTATIVE`, `LOST`) and tier-2 recovery candidates; a tier-1 candidate that is consistent with the prediction is never discarded by them. This matters: a ball at a player's feet sits on the prediction, and filtering it there cost 14 frames of track in the test clip. Reacquisition arms after `reacquire_after` frames since the last update, needs `reacquire_confirm` candidates (allowed up to `reacquire_confirm_window` frames apart, so detector dropouts do not reset the run), and hard-resets the KF.
+Candidate filtering is always-on for projection, pitch bounds and bbox shape. **Static pitch marks and player foot bands only gate new tracks** (`TENTATIVE`, `LOST`) and tier-2 recovery candidates; a tier-1 candidate that is consistent with the prediction is never discarded by them. This matters: a ball at a player's feet sits on the prediction, and filtering it there cost 14 frames of track in the test clip. Reacquisition arms after `reacquire_after` frames since the last update, needs `reacquire_confirm` candidates (allowed up to `reacquire_confirm_window` frames apart, so detector dropouts do not reset the run), and hard-resets the KF. `last_frame_record` also exposes `meas_u`/`meas_v` (the accepted measurement's image pixel) for downstream 3D fitting.
+
+### 3b. 3D ball trajectory reconstruction — `core/ball_3d.py`
+To fix monocular **aerial depth drift** (where projecting a high ball onto
+`z = 0` bends a straight long pass violently toward the far touchline),
+`Ball3DReconstructor` implements a lightweight sliding-window **`basic_fitg` +
+straight-chord horizontal deceleration** scheme (no aerodynamic ODE or spin):
+- buffers a short lookahead window (`--ball-3d-delay`, default `1.8 s` ≈
+  45 frames) so gravity curvature past the apex is visible before choosing
+  ground vs airborne; if an active flight is still mid-air past the horizon,
+  holds it briefly (up to `max_segment_s = 3.5 s`) until landing so the whole
+  arc shares one closed fit; `flush()` drains the remaining tail at end of video;
+- segments the buffered 2D pixel track at discontinuities (kicks, bounces,
+  headers, large frame gaps) using a 2-frame symmetric velocity window so
+  1–2 px detector jitter does not cause false mid-flight splits;
+- compares a physically bounded ground model (`z = 0`, `||a_xy|| <= 7 m/s²`)
+  against an endpoint-parameterized 8-parameter ballistic parabola
+  `[x0, y0, z0, x1, y1, z1, g_eff, decel_c]` where `(x, y)` moves strictly
+  along the straight chord `s(u) = u + c*u*(1-u)` and `z(tau)` fits effective
+  gravity `g_eff ∈ [4.5, 13.5] m/s²` (absorbing real vertical drag/lift and
+  playback/scale variance), initialized by a closed-form ray-orthogonal linear
+  solve and refined by bounded `soft_l1` pixel reprojection least squares with
+  both endpoints bounded by `ground_tol_m = 0.25 m` so `z` never dives underground;
+- uses per-frame `(K, R, t)` so panning/zooming PTZ cameras work naturally,
+  interpolates short mid-flight detector dropouts along the fitted parabola,
+  and falls back gracefully to `MODE_GROUND` (`z = 0`) when camera pose is
+  unavailable.
+In `main.py`, airborne points are rendered on BEV in cyan with radius scaled by
+height, an `AIR X.Xm` label, and a faint grey link back to the raw `z = 0`
+projection so drift removal can be inspected visually. `BallDetector` itself is
+untouched.
 
 ### Coordinate systems & projection — `core/projection_utils.py`
 Read it before touching any projection code.

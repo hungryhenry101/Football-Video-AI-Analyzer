@@ -4,6 +4,8 @@ import argparse
 import os
 import time
 
+from collections import deque
+
 import cv2
 import numpy as np
 from tqdm import tqdm
@@ -23,6 +25,13 @@ from core.pitchcal.geometry import project_polyline_segments
 from core.player_tracker import PlayerTracker
 from core.player_position import PlayerPositionFilter
 from core.ball_tracker import OCCLUDED, BallDetector, BallTracker, BallTrackerConfig
+from core.ball_3d import (
+    MODE_AIRBORNE,
+    MODE_GROUND,
+    Ball3DConfig,
+    Ball3DReconstructor,
+    BallFrameObs,
+)
 from core.team_assigner import TeamAssigner
 
 logger = get_logger(__name__)
@@ -120,6 +129,14 @@ def parse_args():
     parser.add_argument(
         "--player-interval", type=float, default=0.15,
         help="seconds between YOLO player detections (default 0.15)",
+    )
+    parser.add_argument(
+        "--ball-3d-delay", type=float, default=1.8,
+        help="sliding lookahead window in seconds for 3D ball parabola fitting (default 1.8)",
+    )
+    parser.add_argument(
+        "--no-ball-3d", action="store_true",
+        help="disable sliding-window 3D ball reconstruction and draw raw z=0 output",
     )
 
     logging_group = parser.add_argument_group("logging")
@@ -226,6 +243,20 @@ def main():
         config=BallTrackerConfig(pitch_length=pitch_length, pitch_width=pitch_width),
         static_marks=static_marks(pitch_length),
     )
+    ball_3d = None
+    if not args.no_ball_3d:
+        ball_3d = Ball3DReconstructor(
+            fps=fps,
+            config=Ball3DConfig(
+                delay_s=max(0.0, float(args.ball_3d_delay)),
+                pitch_length=pitch_length,
+                pitch_width=pitch_width,
+            ),
+        )
+        logger.info(
+            "3D ball reconstruction enabled (delay=%.2fs / %d frames, basic_fitg parabola)",
+            args.ball_3d_delay, ball_3d.delay_frames,
+        )
     player_tracker = PlayerTracker(PLAYER_MODEL_PATH, device)
     player_positions = PlayerPositionFilter(pitch_length=pitch_length, pitch_width=pitch_width)
     team_assigner = TeamAssigner(pitch_length=pitch_length, pitch_width=pitch_width)
@@ -336,7 +367,61 @@ def main():
     last_homography = None
     last_K = last_R = last_t = None
     player_accumulator = player_interval  # detect on the first frame
+    pending_frames: dict[int, tuple] = {}
+    ball_trail: deque[tuple[int, int, str]] = deque(maxlen=max(10, int(round(fps * 1.5))))
     started = time.perf_counter()
+
+    def draw_ball_on_bev(bev_img, pt3d, fallback_pred, tracker_state):
+        """Render either the 3D-reconstructed ball point or raw tracker output."""
+        if pt3d is not None and pt3d.mode == MODE_AIRBORNE and pt3d.x is not None and pt3d.y is not None:
+            px, py = geometry.world_to_bev_px(pt3d.x, pt3d.y)
+            if pt3d.ground_xy is not None:
+                gx, gy = geometry.world_to_bev_px(pt3d.ground_xy[0], pt3d.ground_xy[1])
+                if 0 <= gx < bev_canvas_w and 0 <= gy < bev_canvas_h:
+                    cv2.line(bev_img, (gx, gy), (px, py), (120, 120, 120), 1)
+                    cv2.circle(bev_img, (gx, gy), 3, (150, 150, 150), 1)
+            height_m = pt3d.height_m or 0.0
+            radius = int(round(5 + min(height_m * 0.6, 5.0)))
+            color = (255, 255, 0)  # cyan for airborne 3D parabola
+            cv2.circle(bev_img, (px, py), radius, color, -1 if pt3d.observed else 2)
+            cv2.putText(
+                bev_img, f"AIR {height_m:.1f}m",
+                (px + radius + 3, py + 4),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1,
+            )
+            ball_trail.append((px, py, MODE_AIRBORNE))
+        elif pt3d is not None and pt3d.mode == MODE_GROUND and pt3d.x is not None and pt3d.y is not None:
+            px, py = geometry.world_to_bev_px(pt3d.x, pt3d.y)
+            cv2.circle(bev_img, (px, py), 5, (0, 255, 255), -1)
+            ball_trail.append((px, py, MODE_GROUND))
+        elif fallback_pred is not None:
+            px, py = geometry.world_to_bev_px(fallback_pred[0], fallback_pred[1])
+            if tracker_state == OCCLUDED:
+                cv2.circle(bev_img, (px, py), 5, (0, 255, 255), 2)
+            else:
+                cv2.circle(bev_img, (px, py), 5, (0, 255, 255), -1)
+            ball_trail.append((px, py, MODE_GROUND))
+
+        # Subtle recent BEV trail so straightened flight arcs are easy to inspect.
+        for j in range(1, len(ball_trail)):
+            p0 = ball_trail[j - 1]
+            p1 = ball_trail[j]
+            trail_color = (255, 255, 0) if p1[2] == MODE_AIRBORNE else (0, 200, 200)
+            cv2.line(bev_img, (p0[0], p0[1]), (p1[0], p1[1]), trail_color, 1)
+
+    def emit_buffered_frames(points):
+        """Write frames whose lookahead window has closed."""
+        for pt in points:
+            entry = pending_frames.pop(pt.frame_idx, None)
+            if entry is None:
+                continue
+            cam_img, bev_img, fallback_pred, tracker_state = entry
+            draw_ball_on_bev(bev_img, pt, fallback_pred, tracker_state)
+            out_cam.write(cam_img)
+            out_bev.write(bev_img)
+            if display:
+                cv2.imshow("cam", cam_img)
+                cv2.imshow("bev", bev_img)
 
     try:
         for i in tqdm(range(limit)):
@@ -500,12 +585,6 @@ def main():
                 f"{ball_tracker.state} m{ball_tracker.miss_count} r{ball_tracker.reject_count}",
                 (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 0, 0), 2,
             )
-            if prediction is not None:
-                px, py = geometry.world_to_bev_px(prediction[0], prediction[1])
-                if ball_tracker.state == OCCLUDED:
-                    cv2.circle(bev_canva, (px, py), 5, (0, 255, 255), 2)  # hollow
-                else:
-                    cv2.circle(bev_canva, (px, py), 5, (0, 255, 255), -1)  # yellow
 
             logger.debug(
                 "frame: %d players on pitch, %d ball candidate(s); ball state=%s "
@@ -542,15 +621,37 @@ def main():
             cv2.putText(cam_canva, quality, (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
 
-            out_cam.write(cam_canva)
-            out_bev.write(bev_canva)
-
-            if display:
-                cv2.imshow("cam", cam_canva)
-                cv2.imshow("bev", bev_canva)
+            if ball_3d is not None:
+                rec = ball_tracker.last_frame_record
+                meas_u, meas_v = rec.get("meas_u"), rec.get("meas_v")
+                meas_x, meas_y = rec.get("meas_x"), rec.get("meas_y")
+                pixel_uv = (float(meas_u), float(meas_v)) if meas_u is not None and meas_v is not None else None
+                ground_xy = (float(meas_x), float(meas_y)) if meas_x is not None and meas_y is not None else None
+                obs = BallFrameObs(
+                    frame_idx=frame_idx,
+                    pixel_uv=pixel_uv,
+                    ground_xy=ground_xy,
+                    K=K.copy() if K is not None else None,
+                    R=R.copy() if R is not None else None,
+                    t=t.copy() if t is not None else None,
+                    H=homography.copy() if homography is not None else None,
+                    calib_valid=calib_valid,
+                    player_xy=tuple(on_pitch_pos.values()) if on_pitch_pos else None,
+                )
+                pending_frames[frame_idx] = (cam_canva, bev_canva, prediction, ball_tracker.state)
+                emit_buffered_frames(ball_3d.push_frame(obs))
+            else:
+                draw_ball_on_bev(bev_canva, None, prediction, ball_tracker.state)
+                out_cam.write(cam_canva)
+                out_bev.write(bev_canva)
+                if display:
+                    cv2.imshow("cam", cam_canva)
+                    cv2.imshow("bev", bev_canva)
             delay = max(1, int(1000 / fps))
             if cv2.waitKey(delay) & 0xFF == ord("q"):
                 break
+        if ball_3d is not None:
+            emit_buffered_frames(ball_3d.flush())
     finally:
         clear_frame_context()
         out_cam.release()
@@ -564,6 +665,13 @@ def main():
         "processed %d frame(s) in %.1fs (%.2f fps)",
         processed, elapsed, processed / elapsed if elapsed > 0 else 0.0,
     )
+    if ball_3d is not None:
+        logger.info(
+            "ball 3D summary: %d airborne segment(s), %d airborne frame(s), %d ground frame(s)",
+            len(ball_3d.airborne_segments_seen),
+            ball_3d.airborne_frame_count,
+            ball_3d.ground_frame_count,
+        )
     return 0
 
 

@@ -141,7 +141,7 @@ FRAME_FIELDS = [
     "n_raw", "n_plausible", "n_candidates", "accepted",
     "best_d2", "best_dist_m", "gate_chi2", "gate_m",
     "stat_gate_m", "phys_gate_m",
-    "pred_x", "pred_y", "meas_x", "meas_y", "innov_x", "innov_y",
+    "pred_x", "pred_y", "meas_x", "meas_y", "meas_u", "meas_v", "innov_x", "innov_y",
 ]
 
 CANDIDATE_FIELDS = [
@@ -375,6 +375,8 @@ class BallTracker:
         measured = best if accepted else None
         meas_x = None if measured is None else measured["x"]
         meas_y = None if measured is None else measured["y"]
+        meas_u = None if measured is None else measured["u"]
+        meas_v = None if measured is None else measured["v"]
         pred_x, pred_y = pred if pred is not None else (None, None)
         innov_x = innov_y = None
         if pred_x is not None and meas_x is not None:
@@ -407,6 +409,8 @@ class BallTracker:
             "pred_y": pred_y,
             "meas_x": meas_x,
             "meas_y": meas_y,
+            "meas_u": meas_u,
+            "meas_v": meas_v,
             "innov_x": innov_x,
             "innov_y": innov_y,
         }
